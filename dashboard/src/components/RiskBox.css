@@ -1,0 +1,60 @@
+.risk-box {
+  padding: 2rem;
+  border-radius: 16px;
+  color: white;
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.15);
+  margin-bottom: 1.5rem;
+  animation: slideIn 0.5s ease-out;
+}
+
+@keyframes slideIn {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.risk-emoji {
+  font-size: 3rem;
+}
+
+.risk-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.risk-level {
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: 1px;
+}
+
+.cases-text {
+  font-size: 1rem;
+  opacity: 0.95;
+  font-weight: 500;
+}
+
+@media (max-width: 768px) {
+  .risk-box {
+    flex-direction: column;
+    text-align: center;
+    gap: 1rem;
+  }
+
+  .risk-emoji {
+    font-size: 2.5rem;
+  }
+
+  .risk-level {
+    font-size: 1.3rem;
+  }
+}

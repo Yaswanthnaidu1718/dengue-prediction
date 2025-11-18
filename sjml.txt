@@ -1,0 +1,200 @@
+# ===============================================
+# 🦟 Dengue Case Prediction (San Juan)
+# Tuned XGBoost + LightGBM Ensemble (Optuna)
+# ===============================================
+
+!pip install xgboost lightgbm optuna --quiet
+
+import pandas as pd, numpy as np, matplotlib.pyplot as plt, optuna, warnings
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.preprocessing import StandardScaler
+import xgboost as xgb
+import lightgbm as lgb
+warnings.filterwarnings("ignore")
+
+# ===============================================
+# 1️⃣ Load and Prepare San Juan Data
+# ===============================================
+train_features = pd.read_csv("dengue_features_train.csv")
+train_labels   = pd.read_csv("dengue_labels_train.csv")
+test_features  = pd.read_csv("dengue_features_test.csv")
+
+train_df = pd.merge(train_features, train_labels, on=["city","year","weekofyear"], how="inner")
+train_df = train_df[train_df["city"] == "sj"].reset_index(drop=True)
+test_df = test_features[test_features["city"] == "sj"].reset_index(drop=True)
+
+train_df.fillna(train_df.median(numeric_only=True), inplace=True)
+test_df.fillna(test_df.median(numeric_only=True), inplace=True)
+
+# ===============================================
+# 2️⃣ Feature Engineering (with test fix)
+# ===============================================
+def add_features(df):
+    df["weekofyear_sin"] = np.sin(2*np.pi*df["weekofyear"]/52)
+    df["weekofyear_cos"] = np.cos(2*np.pi*df["weekofyear"]/52)
+    for col in ["reanalysis_air_temp_k","reanalysis_avg_temp_k",
+                "reanalysis_specific_humidity_g_per_kg",
+                "station_avg_temp_c","station_precip_mm"]:
+        if col in df.columns:
+            for lag in [1,2,3]:
+                df[f"{col}_lag{lag}"] = df[col].shift(lag)
+            df[f"{col}_roll7"] = df[col].rolling(7, min_periods=1).mean()
+    return df
+
+train_df = add_features(train_df)
+test_df  = add_features(test_df)
+
+# Add autoregressive dengue cases
+train_df["prev_cases_1"] = train_df["total_cases"].shift(1).bfill()
+train_df["prev_cases_2"] = train_df["total_cases"].shift(2).bfill()
+
+# Ensure test has same lag columns
+last_cases = train_df["total_cases"].iloc[-2:].values
+test_df["prev_cases_1"] = last_cases[-1]
+test_df["prev_cases_2"] = last_cases[-2]
+
+train_df.fillna(train_df.median(numeric_only=True), inplace=True)
+test_df.fillna(test_df.median(numeric_only=True), inplace=True)
+
+# ===============================================
+# 3️⃣ Align Columns and Scale
+# ===============================================
+X = train_df.drop(columns=["city","week_start_date","total_cases"])
+y = np.log1p(train_df["total_cases"])
+X_test = test_df.drop(columns=["city","week_start_date"], errors="ignore")
+
+# Align columns
+X_test = X_test.reindex(columns=X.columns, fill_value=0)
+
+scaler = StandardScaler()
+X_scaled = scaler.fit_transform(X)
+X_test_scaled = scaler.transform(X_test)
+
+X_train, X_val, y_train, y_val = train_test_split(X_scaled, y, test_size=0.2, random_state=42)
+
+# ===============================================
+# 4️⃣ Optuna Tuning – XGBoost
+# ===============================================
+def objective_xgb(trial):
+    params = {
+        "objective": "reg:squarederror",
+        "eval_metric": "mae",
+        "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.2),
+        "max_depth": trial.suggest_int("max_depth", 4, 10),
+        "min_child_weight": trial.suggest_int("min_child_weight", 1, 6),
+        "subsample": trial.suggest_float("subsample", 0.6, 1.0),
+        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
+        "lambda": trial.suggest_float("lambda", 0.1, 2.0),
+        "alpha": trial.suggest_float("alpha", 0.0, 1.0)
+    }
+    dtrain = xgb.DMatrix(X_train, label=y_train)
+    dval   = xgb.DMatrix(X_val, label=y_val)
+    model = xgb.train(params, dtrain, num_boost_round=500, evals=[(dval, "val")],
+                      early_stopping_rounds=50, verbose_eval=False)
+    preds = np.expm1(model.predict(dval))
+    y_val_real = np.expm1(y_val)
+    return mean_absolute_error(y_val_real, preds)
+
+print("\n🔍 Tuning XGBoost parameters (3–5 min)...")
+study_xgb = optuna.create_study(direction="minimize")
+study_xgb.optimize(objective_xgb, n_trials=25, show_progress_bar=True)
+best_params_xgb = study_xgb.best_params
+print("\n✅ Best XGBoost params:", best_params_xgb)
+
+# Train final XGBoost
+dtrain_full = xgb.DMatrix(X_scaled, label=y)
+model_xgb = xgb.train(best_params_xgb, dtrain_full, num_boost_round=1000)
+preds_xgb = np.maximum(0, np.round(np.expm1(model_xgb.predict(xgb.DMatrix(X_test_scaled)))))
+
+# ===============================================
+# 5️⃣ Optuna Tuning – LightGBM (fixed verbose issue)
+# ===============================================
+def objective_lgb(trial):
+    params = {
+        "objective": "regression",
+        "metric": "mae",
+        "learning_rate": trial.suggest_float("learning_rate", 0.01, 0.2),
+        "num_leaves": trial.suggest_int("num_leaves", 20, 80),
+        "max_depth": trial.suggest_int("max_depth", 4, 10),
+        "feature_fraction": trial.suggest_float("feature_fraction", 0.6, 1.0),
+        "bagging_fraction": trial.suggest_float("bagging_fraction", 0.6, 1.0),
+        "lambda_l1": trial.suggest_float("lambda_l1", 0.0, 1.0),
+        "lambda_l2": trial.suggest_float("lambda_l2", 0.0, 2.0),
+        "verbosity": -1
+    }
+
+    dtrain = lgb.Dataset(X_train, label=y_train)
+
+    model = lgb.train(
+        params,
+        dtrain,
+        num_boost_round=500,
+        valid_sets=[dtrain],
+        callbacks=[
+            lgb.early_stopping(stopping_rounds=50),
+            lgb.log_evaluation(period=0)  # disables logging (replaces verbose_eval)
+        ]
+    )
+
+    preds = np.expm1(model.predict(X_val))
+    y_val_real = np.expm1(y_val)
+    return mean_absolute_error(y_val_real, preds)
+
+print("\n🔍 Tuning LightGBM parameters (3–5 min)...")
+study_lgb = optuna.create_study(direction="minimize")
+study_lgb.optimize(objective_lgb, n_trials=25, show_progress_bar=True)
+best_params_lgb = study_lgb.best_params
+print("\n✅ Best LightGBM params:", best_params_lgb)
+
+# Train final LGBM
+model_lgb = lgb.LGBMRegressor(**best_params_lgb)
+model_lgb.fit(X_scaled, y)
+preds_lgb = np.maximum(0, np.round(np.expm1(model_lgb.predict(X_test_scaled))))
+
+# ===============================================
+# 6️⃣ Evaluation
+# ===============================================
+y_val_real = np.expm1(y_val)
+y_pred_xgb_val = np.expm1(model_xgb.predict(xgb.DMatrix(X_val)))
+y_pred_lgb_val = np.expm1(model_lgb.predict(X_val))
+
+def evaluate_model(name, y_true, y_pred):
+    mae = mean_absolute_error(y_true, y_pred)
+    r2 = r2_score(y_true, y_pred)
+    mape = np.mean(np.abs((y_true - y_pred) / np.maximum(y_true, 1))) * 100
+    acc = 100 - mape
+    print(f"\n📊 {name} Results:")
+    print(f"MAE: {mae:.2f}, R²: {r2:.3f}, MAPE: {mape:.2f}%, Accuracy: {acc:.2f}%")
+    return {"Model": name, "MAE": mae, "R²": r2, "MAPE": mape, "Accuracy": acc}
+
+results = [
+    evaluate_model("XGBoost", y_val_real, y_pred_xgb_val),
+    evaluate_model("LightGBM", y_val_real, y_pred_lgb_val)
+]
+
+results_df = pd.DataFrame(results)
+print("\n🏆 Model Comparison Summary:")
+print(results_df)
+
+# ===============================================
+# 7️⃣ Feature Importance Plot (XGBoost)
+# ===============================================
+importance = model_xgb.get_score(importance_type="gain")
+sorted_imp = sorted(importance.items(), key=lambda x: x[1], reverse=True)[:15]
+plt.figure(figsize=(8,5))
+plt.barh([k for k,v in sorted_imp], [v for k,v in sorted_imp])
+plt.title("🎯 Top 15 Feature Importances (XGBoost – San Juan)")
+plt.gca().invert_yaxis()
+plt.tight_layout()
+plt.show()
+
+# ===============================================
+# 8️⃣ Export Predictions
+# ===============================================
+submission = pd.read_csv("submission_format.csv")
+submission = submission[submission["city"] == "sj"].reset_index(drop=True)
+submission["total_cases_xgb"] = preds_xgb.astype(int)
+submission["total_cases_lgbm"] = preds_lgb.astype(int)
+submission.to_csv("sj_xgb_lgbm_results.csv", index=False)
+print("\n✅ Results saved as sj_xgb_lgbm_results.csv")
